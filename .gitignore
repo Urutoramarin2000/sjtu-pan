@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.DS_Store
+
+# Never commit credentials, cookies, tokens, QR dumps, or transfer state
+config.json
+*.env
+.env*
+uploads/
+*.sjtu-pan.part
+*.aria2
+qr*.png
