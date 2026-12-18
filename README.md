@@ -10,7 +10,8 @@
 - **凭据安全 & 自动续期**：不接触账号密码，凭据保存在 `~/.config/sjtu-pan/config.json`（目录 `700`、文件 `600`）；若登录时下发了 `JAAuthCookie`，`user_token` 过期时会自动尝试静默续期。
 - **高速断点续传下载**：解析 S3/COS 预签名直链，自动优先调用 `aria2c -c -x 8`（未安装则回退 `curl -C -`）；直链通过 stdin 传递（不出现在 `ps` 中），超时或过期后自动刷新直链续传。
 - **大文件并发分片上传**：默认 `16 MiB` 分片 × 4 并发，超大文件自动翻倍分片大小（满足 10,000 分片上限，无 20 GB 限制），支持断点续传（`~/.config/sjtu-pan/uploads/`）。
-- **个人空间 + 群组空间**：支持 `spaces` 查看并通过 `--space` 切换。
+- **个人空间 + 群组空间 + 分享链接**：支持 `spaces` 查看并通过 `--space` 切换；`ls` / `du` / `get` / `stat` / `url` 均支持直接传入分享链接（无需先转存，公开分享甚至无需登录，支持提取码与 10 分钟临时令牌自动续期）。
+- **一键统计大小（`du`）**：并发扫描统计单个文件、文件夹或分享链接的总大小、文件数与子目录数，支持 `-d` 展开深度与排序。
 - **默认直连**：默认忽略环境变量中的 `HTTP(S)_PROXY`，避免大流量误走本地代理（需要走代理时加 `--use-env-proxy`）。
 
 ## 安装
@@ -65,9 +66,20 @@ sjtu-pan logout                # 清除本地保存的凭据
 
 ```bash
 sjtu-pan ls -l /                           # 列目录（-r 递归）
+sjtu-pan du /Data                          # 一键看文件夹大小（默认展开 1 层，按大小降序）
+sjtu-pan du /Data -d 0                     # 仅看总大小与文件数
+sjtu-pan du /Data -d 2 --dirs-only         # 展开 2 层，仅看子目录
 sjtu-pan stat /Data/big.tar                # 查看元信息
 sjtu-pan search 关键词                      # 全局搜索（加 --exact 精确匹配）
 sjtu-pan url /Data/big.tar                 # 打印临时预签名下载直链
+
+# 直接浏览 / 统计 / 下载分享链接（公开分享无需登录，无需转存）
+sjtu-pan ls "https://pan.sjtu.edu.cn/web/share/<token>" -l -p <提取码>
+sjtu-pan du "https://pan.sjtu.edu.cn/web/share/<token>" -p <提取码>
+sjtu-pan get "https://pan.sjtu.edu.cn/web/share/<token>" ./ -p <提取码>
+sjtu-pan get "https://pan.sjtu.edu.cn/web/share/<token>" ./ -p <提取码> --subpath /dir/file.tar
+# 也支持直接粘贴含“提取码: xxxx”的整段分享文本：
+sjtu-pan get "链接: https://pan.sjtu.edu.cn/web/share/<token>, 提取码: xxxx" ./
 
 # 下载（大任务建议放在 tmux 中执行）
 sjtu-pan get /Data/big.tar ./              # 单文件下载（自动断点续传）

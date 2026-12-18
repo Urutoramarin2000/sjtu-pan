@@ -41,7 +41,7 @@ from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 
 import requests
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 BASE_URL = "https://pan.sjtu.edu.cn"
 DEFAULT_SSO_CODE = "xpw8ou8y"
 MAX_PART_NUMBER = 10_000
@@ -170,6 +170,37 @@ def safe_local_name(name: str) -> str:
     if n in ("", ".", ".."):
         raise PanError(f"非法文件名: {name!r}")
     return n
+
+
+SHARE_URL_RE = re.compile(r"https?://pan\.sjtu\.edu\.cn/web/share/([A-Za-z0-9_-]+)(?:[^\s,，;；]*)?")
+SHARE_SHORT_RE = re.compile(r"^share:([A-Za-z0-9_-]+)$")
+EXTRACT_CODE_RE = re.compile(r"(?:提取码|访问码|密码)\s*[:：=]?\s*([A-Za-z0-9]{4,16})")
+
+
+def parse_share_ref(text: Optional[str]) -> Optional[Tuple[str, str]]:
+    """Return (share_token, inline_extraction_code) if text contains a SJTU Pan share link."""
+    if not text:
+        return None
+    s = text.strip()
+    m = SHARE_SHORT_RE.match(s)
+    if m:
+        return m.group(1), ""
+    m = SHARE_URL_RE.search(s)
+    if not m:
+        return None
+    token = m.group(1)
+    code = ""
+    qs = parse_qs(urlsplit(m.group(0)).query)
+    for key in ("code", "pwd", "extraction_code", "extractionCode"):
+        vals = qs.get(key)
+        if vals and vals[0]:
+            code = vals[0].strip()
+            break
+    if not code:
+        cm = EXTRACT_CODE_RE.search(s)
+        if cm:
+            code = cm.group(1).strip()
+    return token, code
 
 
 def curl_escape(value: str) -> str:
@@ -541,6 +572,10 @@ class Space:
     group_id: str = ""
     team_id: str = ""
     space_org_id: str = ""
+    share_token: str = ""
+    share_code: str = ""
+    share_allow_anon: bool = True
+    share_expire: str = ""
 
 
 @dataclass
@@ -569,7 +604,7 @@ def _new_session(use_env_proxy: bool = False, bare: bool = False) -> requests.Se
         s.headers.clear()
     else:
         s.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json, text/plain, */*"})
-    adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
+    adapter = requests.adapters.HTTPAdapter(pool_connections=32, pool_maxsize=64)
     s.mount("https://", adapter)
     s.mount("http://", adapter)
     return s
@@ -946,6 +981,56 @@ class PanClient:
         self._spaces_cache = spaces
         return spaces
 
+    def resolve_share(self, share_token: str, extraction_code: str = "") -> Space:
+        url = f"{BASE_URL}/user/v1/share/url-detail/{quote(share_token, safe='')}"
+        resp = self.http.get(url, timeout=API_TIMEOUT)
+        if resp.status_code >= 400:
+            raise _parse_api_error(resp)
+        info = resp.json() if resp.content else {}
+        if not isinstance(info, dict):
+            raise PanError("分享链接信息返回异常")
+        if info.get("disabled") or info.get("status") in (0, 3, 4):
+            raise PanError("该分享链接已失效、过期或被取消")
+        allow_anon = bool(info.get("allowAnonymousUser", True))
+        if not allow_anon and not self.user_token:
+            raise AuthError("该分享仅限登录用户访问，请先运行: sjtu-pan login")
+        name = str(info.get("name") or info.get("fileName") or share_token)
+        code = (extraction_code or "").strip()
+        if info.get("needExtractionCode") and not code:
+            if sys.stdin.isatty():
+                code = input(f"分享「{name}」需要提取码，请输入: ").strip()
+            if not code:
+                raise PanError(f"分享「{name}」需要提取码，请通过 -p <提取码> 指定")
+        expire = "永久" if info.get("isPermanent") else fmt_mtime(str(info.get("expireTime") or ""))
+        return Space(
+            space_id=f"share:{share_token}",
+            name=name,
+            kind="share",
+            share_token=share_token,
+            share_code=code,
+            share_allow_anon=allow_anon,
+            share_expire=expire,
+        )
+
+    def resolve_target(
+        self,
+        raw_path: Optional[str],
+        space_arg: Optional[str] = None,
+        code_arg: Optional[str] = None,
+        subpath_arg: Optional[str] = None,
+    ) -> Tuple[Space, str]:
+        ref = parse_share_ref(raw_path)
+        if ref is not None:
+            tok, inline_code = ref
+            sp = self.resolve_share(tok, code_arg or inline_code)
+            return sp, norm_remote(subpath_arg or "/")
+        ref = parse_share_ref(space_arg)
+        if ref is not None:
+            tok, inline_code = ref
+            sp = self.resolve_share(tok, code_arg or inline_code)
+            return sp, norm_remote(subpath_arg or raw_path or "/")
+        return self.resolve_space(space_arg), norm_remote(raw_path or "/")
+
     def resolve_space(self, selector: Optional[str]) -> Space:
         sel = (selector or self.cfg.get("default_space") or "personal").strip()
         if sel in ("", "personal", "个人空间"):
@@ -969,22 +1054,48 @@ class PanClient:
             cached = self._creds.get(space.space_id)
             if cached and not force and time.time() < cached.expires_at - TOKEN_EXPIRY_MARGIN:
                 return cached
-        oid = self.ensure_org()
-        if space.kind == "personal":
-            data = self._user_req("POST", f"/user/v1/space/{oid}/personal")
+        if space.kind == "share":
+            params: Dict[str, Any] = {
+                "extraction_code": space.share_code,
+                "device_id": "Chrome 126.0.0.0",
+            }
+            if self.user_token and not space.share_allow_anon:
+                params["user_token"] = self.user_token
+            url = (
+                f"{BASE_URL}/user/v1/share/verify-extraction-code/{quote(space.share_token, safe='')}"
+                + build_query(params)
+            )
+            resp = self.http.get(url, timeout=API_TIMEOUT)
+            if resp.status_code == 401 and not space.share_allow_anon and self._try_refresh_user_token():
+                params["user_token"] = self.user_token
+                url = (
+                    f"{BASE_URL}/user/v1/share/verify-extraction-code/{quote(space.share_token, safe='')}"
+                    + build_query(params)
+                )
+                resp = self.http.get(url, timeout=API_TIMEOUT)
+            if resp.status_code >= 400:
+                err = _parse_api_error(resp)
+                if "captcha" in err.code.lower() or "captcha" in str(err).lower():
+                    raise PanError("该分享触发了图形验证码，请先在浏览器中打开验证后再试", status=err.status, code=err.code)
+                raise err
+            data = resp.json() if resp.content else {}
         else:
-            try:
-                data = self._user_req(
-                    "POST", f"/user/v1/space/{oid}/token/{space.space_id}"
-                )
-            except PanError:
-                if not space.group_id:
-                    raise
-                data = self._user_req(
-                    "GET",
-                    f"/user/v1/space/{oid}/group/{space.group_id}",
-                    params={"space_org_id": space.space_org_id or oid},
-                )
+            oid = self.ensure_org()
+            if space.kind == "personal":
+                data = self._user_req("POST", f"/user/v1/space/{oid}/personal")
+            else:
+                try:
+                    data = self._user_req(
+                        "POST", f"/user/v1/space/{oid}/token/{space.space_id}"
+                    )
+                except PanError:
+                    if not space.group_id:
+                        raise
+                    data = self._user_req(
+                        "GET",
+                        f"/user/v1/space/{oid}/group/{space.group_id}",
+                        params={"space_org_id": space.space_org_id or oid},
+                    )
         if not isinstance(data, dict) or not data.get("accessToken"):
             raise PanError(f"获取空间 {space.name} 凭据失败: {data}")
         expires_in = float(data.get("expiresIn") or 3600)
@@ -1029,31 +1140,46 @@ class PanClient:
             return Entry(name="/", path="/", is_dir=True)
         enc = encode_remote(rp)
         resp = self._space_req("GET", space, f"/api/v1/directory/{{lib}}/{{sid}}/{enc}", params={"info": None})
-        if resp.status_code == 404:
-            return None
-        if resp.status_code >= 400:
+        if resp.status_code < 400:
+            data = resp.json()
+            if isinstance(data, dict) and data.get("type"):
+                return self._to_entry(data, fallback_path=rp)
+        elif resp.status_code != 404:
             err = _parse_api_error(resp)
-            if err.code in ("NoSuchDirectory", "NoSuchFile", "PathNotFound", "SourceFileNotFound"):
-                return None
-            raise err
-        return self._to_entry(resp.json(), fallback_path=rp)
+            if err.code not in ("NoSuchDirectory", "NoSuchFile", "DirectoryNotFound", "PathNotFound", "SourceFileNotFound"):
+                raise err
+        if space.kind == "share":
+            parent, _, name = rp.rpartition("/")
+            try:
+                for e in self.list_dir(space, parent or "/"):
+                    if e.name == name or norm_remote(e.path) == rp:
+                        return e
+            except PanError:
+                pass
+        return None
 
     def list_dir(self, space: Space, remote_path: str = "/", page_size: int = 200) -> List[Entry]:
         rp = norm_remote(remote_path)
         enc = encode_remote(rp)
         entries: List[Entry] = []
         page = 1
+        marker: Optional[str] = None
         while True:
+            params: Dict[str, Any] = {
+                "order_by": "name",
+                "order_by_type": "asc",
+            }
+            if marker:
+                params["marker"] = marker
+                params["limit"] = page_size
+            else:
+                params["page"] = page
+                params["page_size"] = page_size
             resp = self._space_req(
                 "GET",
                 space,
                 f"/api/v1/directory/{{lib}}/{{sid}}/{enc}",
-                params={
-                    "page": page,
-                    "page_size": page_size,
-                    "order_by": "name",
-                    "order_by_type": "asc",
-                },
+                params=params,
             )
             if resp.status_code >= 400:
                 raise _parse_api_error(resp)
@@ -1062,11 +1188,66 @@ class PanClient:
             for item in contents:
                 if isinstance(item, dict):
                     entries.append(self._to_entry(item))
+            next_marker = str(data.get("nextMarker") or data.get("next_marker") or "")
+            if next_marker and data.get("hasMore", True):
+                marker = next_marker
+                continue
             total = int(data.get("totalNum") or 0)
-            if len(contents) < page_size or (total and len(entries) >= total):
+            if not contents or (total and len(entries) >= total) or (not total and len(contents) < page_size):
                 break
             page += 1
         return entries
+
+    def walk_concurrent(
+        self,
+        space: Space,
+        remote_dir: str,
+        jobs: int = 8,
+        show_progress: bool = False,
+    ) -> List[Entry]:
+        """Collect all files under remote_dir concurrently using a thread pool."""
+        root = norm_remote(remote_dir)
+        files: List[Entry] = []
+        pending_dirs: List[str] = [root]
+        scanned = 0
+        total_bytes = 0
+        last_print = 0.0
+        is_tty = show_progress and sys.stderr.isatty()
+        n_workers = max(1, min(16, int(jobs)))
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+                inflight: Dict[concurrent.futures.Future, str] = {}
+                while pending_dirs or inflight:
+                    while pending_dirs and len(inflight) < n_workers * 2:
+                        d = pending_dirs.pop()
+                        inflight[pool.submit(self.list_dir, space, d)] = d
+                    done, _ = concurrent.futures.wait(
+                        inflight.keys(), return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    for fut in done:
+                        inflight.pop(fut)
+                        items = fut.result()
+                        scanned += 1
+                        for e in items:
+                            if e.is_dir:
+                                pending_dirs.append(norm_remote(e.path))
+                            else:
+                                files.append(e)
+                                total_bytes += e.size
+                    if is_tty:
+                        now = time.monotonic()
+                        if now - last_print >= 0.25:
+                            last_print = now
+                            sys.stderr.write(
+                                f"\r\x1b[K扫描中: {scanned} 目录, {len(files)} 文件 ({fmt_bytes(total_bytes)})..."
+                            )
+                            sys.stderr.flush()
+        finally:
+            if is_tty and last_print > 0:
+                sys.stderr.write("\r\x1b[K")
+                sys.stderr.flush()
+        files.sort(key=lambda e: e.path)
+        return files
 
     def walk(self, space: Space, remote_dir: str) -> Iterable[Entry]:
         stack = [norm_remote(remote_dir)]
@@ -1401,7 +1582,7 @@ def download_one(
         if stalls >= max_stalls:
             raise PanError(f"下载失败 ({err_msg})，已保留断点文件: {part}")
         # Force space token refresh in case presigned URL or access_token expired.
-        if stalls >= 2:
+        if stalls >= 2 or space.kind == "share":
             client.get_space_cred(space, force=True)
         wait = min(30, 2 ** stalls)
         if show_progress:
@@ -1802,10 +1983,15 @@ def cmd_spaces(args: argparse.Namespace) -> None:
         print(f"{sp.kind:<10} {sp.space_id:<24} {sp.name}")
 
 
+def _print_share_banner(space: Space) -> None:
+    if space.kind == "share":
+        print(f"分享: {space.name} (有效期至: {space.share_expire})", file=sys.stderr)
+
+
 def cmd_ls(args: argparse.Namespace) -> None:
     client = PanClient(use_env_proxy=args.use_env_proxy)
-    space = client.resolve_space(args.space)
-    rp = norm_remote(args.path)
+    space, rp = client.resolve_target(args.path, args.space, args.code, args.subpath)
+    _print_share_banner(space)
     if args.recursive:
         for e in client.walk(space, rp):
             print(f"{fmt_bytes(e.size):>10}  {fmt_mtime(e.mtime):<19}  {e.path}")
@@ -1822,29 +2008,140 @@ def cmd_ls(args: argparse.Namespace) -> None:
             print(e.name + ("/" if e.is_dir else ""))
 
 
+def cmd_du(args: argparse.Namespace) -> None:
+    client = PanClient(use_env_proxy=args.use_env_proxy)
+    space, rp = client.resolve_target(args.path, args.space, args.code, args.subpath)
+    _print_share_banner(space)
+    entry = client.stat(space, rp)
+    if entry is None:
+        raise PanError(f"路径不存在: {rp}")
+
+    def show_sz(n: int) -> str:
+        return str(n) if args.bytes else fmt_bytes(n)
+
+    if not entry.is_dir:
+        print(f"{show_sz(entry.size):>12}  {1:>8} files  {0:>6} dirs  {entry.path}")
+        return
+
+    max_depth = -1 if args.all else int(args.depth)
+    root = norm_remote(rp)
+    root_depth = 0 if root == "/" else root.count("/")
+
+    def rel_depth(p: str) -> int:
+        if p == root:
+            return 0
+        return (0 if p == "/" else p.count("/")) - root_depth
+
+    dir_stats: Dict[str, List[int]] = {root: [0, 0, 0]}  # [bytes, files, subdirs]
+    shown_files: List[Tuple[str, int]] = []
+    scanned_dirs = 0
+    total_files = 0
+    total_bytes = 0
+    last_print = 0.0
+    is_tty = sys.stderr.isatty() and not args.quiet
+
+    def ancestors(p: str) -> Iterable[str]:
+        cur = p
+        while True:
+            yield cur
+            if cur == root or cur == "/":
+                break
+            cur = cur.rpartition("/")[0] or "/"
+
+    n_workers = max(1, min(16, int(args.jobs)))
+    pending: List[str] = [root]
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+            inflight: Dict[concurrent.futures.Future, str] = {}
+            while pending or inflight:
+                while pending and len(inflight) < n_workers * 2:
+                    d = pending.pop()
+                    inflight[pool.submit(client.list_dir, space, d)] = d
+                done, _ = concurrent.futures.wait(
+                    inflight.keys(), return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for fut in done:
+                    d = inflight.pop(fut)
+                    items = fut.result()
+                    scanned_dirs += 1
+                    d_depth = rel_depth(d)
+                    for e in items:
+                        ep = norm_remote(e.path)
+                        if e.is_dir:
+                            if max_depth < 0 or d_depth + 1 <= max_depth:
+                                dir_stats.setdefault(ep, [0, 0, 0])
+                            for anc in ancestors(d):
+                                if anc in dir_stats:
+                                    dir_stats[anc][2] += 1
+                            pending.append(ep)
+                        else:
+                            total_files += 1
+                            total_bytes += e.size
+                            for anc in ancestors(d):
+                                if anc in dir_stats:
+                                    dir_stats[anc][0] += e.size
+                                    dir_stats[anc][1] += 1
+                            if not args.dirs_only and (max_depth < 0 or d_depth + 1 <= max_depth):
+                                shown_files.append((ep, e.size))
+                if is_tty:
+                    now = time.monotonic()
+                    if now - last_print >= 0.2:
+                        last_print = now
+                        sys.stderr.write(
+                            f"\r\x1b[K扫描中: {scanned_dirs} 目录, {total_files} 文件 ({fmt_bytes(total_bytes)})..."
+                        )
+                        sys.stderr.flush()
+    finally:
+        if is_tty and last_print > 0:
+            sys.stderr.write("\r\x1b[K")
+            sys.stderr.flush()
+
+    rows: List[Tuple[int, int, int, str, bool]] = []
+    for dp, (sz, fc, dc) in dir_stats.items():
+        if dp == root:
+            continue
+        rows.append((sz, fc, dc, dp + "/", True))
+    for fp, sz in shown_files:
+        rows.append((sz, 1, 0, fp, False))
+
+    if args.sort == "name":
+        rows.sort(key=lambda r: r[3].lower())
+    else:
+        rows.sort(key=lambda r: (-r[0], r[3].lower()))
+
+    for sz, fc, dc, label, is_d in rows:
+        f_col = f"{fc:>8} files" if is_d else f"{'':>14}"
+        d_col = f"{dc:>6} dirs" if is_d else f"{'':>11}"
+        print(f"{show_sz(sz):>12}  {f_col}  {d_col}  {label}")
+    if rows:
+        print("-" * 56)
+    tot_sz, tot_fc, tot_dc = dir_stats[root]
+    print(f"{show_sz(tot_sz):>12}  {tot_fc:>8} files  {tot_dc:>6} dirs  {root} (总计)")
+
+
 def cmd_stat(args: argparse.Namespace) -> None:
     client = PanClient(use_env_proxy=args.use_env_proxy)
-    space = client.resolve_space(args.space)
-    e = client.stat(space, args.path)
+    space, rp = client.resolve_target(args.path, args.space, args.code, args.subpath)
+    e = client.stat(space, rp)
     if e is None:
-        raise PanError(f"路径不存在: {args.path}")
+        raise PanError(f"路径不存在: {rp}")
     print(json.dumps(e.__dict__, ensure_ascii=False, indent=2))
 
 
 def cmd_url(args: argparse.Namespace) -> None:
     client = PanClient(use_env_proxy=args.use_env_proxy)
-    space = client.resolve_space(args.space)
-    e = client.stat(space, args.path)
+    space, rp = client.resolve_target(args.path, args.space, args.code, args.subpath)
+    e = client.stat(space, rp)
     if e is None or e.is_dir:
-        raise PanError(f"文件不存在或是目录: {args.path}")
+        raise PanError(f"文件不存在或是目录: {rp}")
     print(client.get_download_url(space, e.path, user_id=e.user_id))
 
 
 def cmd_get(args: argparse.Namespace) -> None:
     client = PanClient(use_env_proxy=args.use_env_proxy)
-    space = client.resolve_space(args.space)
+    space, rp = client.resolve_target(args.remote, args.space, args.code, args.subpath)
+    _print_share_banner(space)
     engine, engine_bin = pick_download_engine(args.engine)
-    rp = norm_remote(args.remote)
     entry = client.stat(space, rp)
     if entry is None:
         raise PanError(f"远端路径不存在: {rp}")
@@ -1870,10 +2167,13 @@ def cmd_get(args: argparse.Namespace) -> None:
         print(f"{'跳过(已存在)' if res == 'skip' else '完成'}: {target}", file=sys.stderr)
         return
 
-    if not args.recursive:
+    if not args.recursive and not (space.kind == "share" and rp == "/"):
         print(f"提示: {rp} 是目录，自动递归下载（可显式加 -r）", file=sys.stderr)
-    base_dir = dest if (not dest.exists() and not args.local.endswith("/")) else (dest / safe_local_name(entry.name or "root"))
-    files = list(client.walk(space, rp))
+    if space.kind == "share" and rp == "/":
+        base_dir = dest
+    else:
+        base_dir = dest if (not dest.exists() and not args.local.endswith("/")) else (dest / safe_local_name(entry.name or "root"))
+    files = client.walk_concurrent(space, rp, jobs=max(8, int(args.jobs)), show_progress=True)
     total_bytes = sum(f.size for f in files)
     print(f"[{engine}] 共 {len(files)} 个文件，总计 {fmt_bytes(total_bytes)} -> {base_dir}", file=sys.stderr)
     if not files:
@@ -2107,32 +2407,49 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("spaces", help="列出可用空间（个人空间及群组空间）")
     sp.set_defaults(func=cmd_spaces)
 
-    sp = sub.add_parser("ls", help="列出目录内容")
-    sp.add_argument("path", nargs="?", default="/", help="远端路径（默认 /）")
+    def add_target_opts(sp_obj: argparse.ArgumentParser) -> None:
+        sp_obj.add_argument("--space", help="指定空间名、space_id 或分享链接")
+        sp_obj.add_argument("-p", "--code", help="分享链接提取码（也可直接粘贴含“提取码: xxxx”的整段文本）")
+        sp_obj.add_argument("--subpath", help="当目标为分享链接时，指定链接内的子路径")
+
+    sp = sub.add_parser("ls", help="列出目录或分享链接内容")
+    sp.add_argument("path", nargs="?", default="/", help="远端路径或分享链接（默认 /）")
     sp.add_argument("-l", "--long", action="store_true", help="显示大小与修改时间")
     sp.add_argument("-r", "--recursive", action="store_true", help="递归列出全部文件")
-    sp.add_argument("--space", help="指定空间名或 space_id")
+    add_target_opts(sp)
     sp.set_defaults(func=cmd_ls)
 
+    sp = sub.add_parser("du", help="统计文件或文件夹大小（支持分享链接与并发扫描）")
+    sp.add_argument("path", nargs="?", default="/", help="远端路径或分享链接（默认 /）")
+    sp.add_argument("-d", "--depth", type=int, default=1, help="展开统计的目录深度（0=仅总计，默认 1）")
+    sp.add_argument("-a", "--all", action="store_true", help="展开全部层级")
+    sp.add_argument("--dirs-only", action="store_true", help="仅显示子目录与总计")
+    sp.add_argument("--sort", choices=["size", "name"], default="size", help="排序方式（默认按大小降序）")
+    sp.add_argument("--bytes", action="store_true", help="以精确字节数显示")
+    sp.add_argument("-j", "--jobs", type=int, default=8, help="并发扫描目录线程数（默认 8）")
+    sp.add_argument("-q", "--quiet", action="store_true", help="不显示扫描进度")
+    add_target_opts(sp)
+    sp.set_defaults(func=cmd_du)
+
     sp = sub.add_parser("stat", help="查看文件或目录元信息")
-    sp.add_argument("path", help="远端路径")
-    sp.add_argument("--space", help="指定空间名或 space_id")
+    sp.add_argument("path", help="远端路径或分享链接")
+    add_target_opts(sp)
     sp.set_defaults(func=cmd_stat)
 
     sp = sub.add_parser("url", help="打印文件的临时预签名 COS 下载直链")
-    sp.add_argument("path", help="远端文件路径")
-    sp.add_argument("--space", help="指定空间名或 space_id")
+    sp.add_argument("path", help="远端文件路径或分享链接（配合 --subpath）")
+    add_target_opts(sp)
     sp.set_defaults(func=cmd_url)
 
-    sp = sub.add_parser("get", help="下载文件或目录（支持断点续传与直链过期自动刷新）")
-    sp.add_argument("remote", help="远端文件或目录路径")
+    sp = sub.add_parser("get", help="下载文件、目录或分享链接（支持断点续传与直链过期自动刷新）")
+    sp.add_argument("remote", help="远端文件/目录路径或分享链接")
     sp.add_argument("local", nargs="?", default=".", help="本地目标文件或目录（默认当前目录）")
     sp.add_argument("-r", "--recursive", action="store_true", help="递归下载目录")
     sp.add_argument("-j", "--jobs", type=int, default=1, help="目录下载并发文件数（默认 1）")
     sp.add_argument("--engine", choices=["auto", "curl", "aria2c"], default="auto", help="下载后端（默认优先 aria2c，否则 curl）")
     sp.add_argument("-x", "--conns", type=int, default=8, help="aria2c 单文件连接数（默认 8）")
     sp.add_argument("--overwrite", action="store_true", help="覆盖已存在的同名文件")
-    sp.add_argument("--space", help="指定空间名或 space_id")
+    add_target_opts(sp)
     sp.set_defaults(func=cmd_get)
 
     sp = sub.add_parser("put", help="上传文件或目录（大文件自动并发分片与断点续传，无 20 GB 限制）")
